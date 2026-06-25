@@ -14,8 +14,6 @@ entities:
   - entity: button.up
   - entity: button.down
   - entity: sensor.post_temp
-  - entity: sensor.raw_data
-  - entity: sensor.cmd
   - entity: sensor.tub_power
   - entity: sensor.time
   - entity: button.time

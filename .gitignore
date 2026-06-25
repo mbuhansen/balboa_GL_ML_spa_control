@@ -1,0 +1,17 @@
+# Secrets - never commit (contains WiFi SSID + password)
+sensor/src/wifi_secrets.h
+
+# Capture / reverse-engineering logs
+*.log
+reverse-engineering/tests/capture-*.log
+
+# PlatformIO build output
+**/.pio/
+.pio/
+
+# Editor
+.vscode/
+**/.vscode/
+
+# Stray / scratch files
+Test.txt

@@ -59,7 +59,20 @@ const int MINUTES_PER_DEGC = 45;
 int delayTime = DELAY_TIME_DEFAULT;
 
 
-#ifdef RSC3
+#ifdef T_CAN485
+// LilyGo T-CAN485 - ESP32 with built-in (auto-direction) RS485 transceiver.
+// Pins per LilyGo official example / Battery-Emulator hw_lilygo.h.
+#define tub Serial2
+#define tubUART UART_NUM_2
+#define RX_PIN 21
+#define TX_PIN 22
+#define RTS_PIN_DEF 25     // unused in passive capture (transceiver is auto-direction); harmless GPIO
+#define PIN_5_PIN_DEF 25   // unused: passive sniffer does not use panel-select
+#define T_CAN485_5V_EN 16  // enable on-board 5V boost (powers the RS485 chip)
+#define T_CAN485_EN    17  // RS485 chip enable (RE)
+#define T_CAN485_SE    19  // RS485 auto-direction enable (SHDN)
+
+#elif RSC3
 #define tub Serial1
 #define tubUART UART_NUM_1
 #define RX_PIN 3
@@ -85,12 +98,22 @@ SoftwareSerial tub;
 #define RTS_PIN D1  // RS485 direction control, RequestToSend TX or RX, required for MAX485 board.
 #endif
 
+#ifndef LED_BUILTIN  // generic esp32dev (e.g. T-CAN485) has no built-in LED macro
+#define LED_BUILTIN 2
+#endif
+
 // Uncomment if you have dual-speed pump
-// #define PUMP1_DUAL_SPEED
-// #define PUMP2_DUAL_SPEED
+ #define PUMP1_DUAL_SPEED
+ #define PUMP2_DUAL_SPEED
 // #define AUX_DUAL_SPEED
 
 // #define USE_FAHRENHEIT
+
+// Capture mode: dump every raw bus message (full real length, incl. the trailing
+// checksum byte the normal parser drops) over Serial + telnet as "CAP:<hex>".
+// Used to reverse-engineer the message checksum. Normal MQTT/HA processing is paused.
+// Enabled automatically by the [env:t-can485] build flag - leave commented here.
+// #define CAPTURE_MODE
 
 // ************************************************************************************************
 // End of config
@@ -107,10 +130,6 @@ HASensorNumber targetTemp("targetTemp", HANumber::PrecisionP1);
 HASensorNumber timeToTemp("timeToTemp");
 HASensor currentState("status");
 HASensor haTime("time");
-HASensor rawData("raw");
-HASensor rawData2("raw2");
-HASensor rawData3("raw3");
-HASensor fbData("fb");
 HASelect tubMode("mode");
 HASensorNumber uptime("uptime");
 HASelect pump1("pump1");
@@ -143,7 +162,7 @@ ESP8266WebServer webserver(80);
 
 int pump1State = 0;
 int pump2State = 0;
-boolean heaterState = false;
+int heaterState = 0;  // 0=off, 1=on, 2=verifying
 boolean lightState = false;
 float tubpowerCalc = 0;
 double tubTemp = -1;
@@ -155,14 +174,9 @@ ArduinoQueue<String> sendBuffer(30);  // TODO: might be better bigger for large 
 unsigned long msgStartTime;
 unsigned long timeSinceMsgStart;
 
-String result = "";
-String lastRaw = "";
-String lastRaw2 = "";
-String lastRaw3 = "";
-String lastRaw4 = "";
-String lastRaw5 = "";
-String lastRaw6 = "";
-String lastFB = "";
+String result = "";       // hex of last message, kept for telnet debug
+String lastRaw = "";      // FA14 status tail, used to detect status changes
+String lastRaw3 = "";     // command echo, used to detect command acceptance
 String lastJSON = "";
 uint32_t lastUptime = 0;
 String timeString = "";
@@ -397,6 +411,13 @@ void setup() {
     Serial.printf("Setting pin %u LOW\n", RTS_PIN_DEF);
     digitalWrite(RTS_PIN_DEF, LOW);
     pinMode(PIN_5_PIN_DEF, INPUT);
+
+#ifdef T_CAN485
+    // Power and enable the on-board RS485 transceiver (auto-direction).
+    pinMode(T_CAN485_5V_EN, OUTPUT); digitalWrite(T_CAN485_5V_EN, HIGH);
+    pinMode(T_CAN485_EN, OUTPUT);    digitalWrite(T_CAN485_EN, HIGH);
+    pinMode(T_CAN485_SE, OUTPUT);    digitalWrite(T_CAN485_SE, HIGH);
+#endif
 #ifdef ESP32
     Serial.printf("Setting serial port as pins %u, %u\n", RX_PIN, TX_PIN);
     tub.begin(9600, SERIAL_8N1, RX_PIN, TX_PIN);
@@ -409,7 +430,9 @@ void setup() {
     tub.updateBaudRate(115200);
 #endif
 
-    attachPanelInterrupt();
+#ifndef CAPTURE_MODE
+    attachPanelInterrupt();  // passive sniffer must NOT flush the RX buffer on pin5 edges
+#endif
 
     webota
         .onStart([]() {
@@ -430,7 +453,11 @@ void setup() {
             attachPanelInterrupt();
         });
 
+#ifdef CAPTURE_MODE
+    init_wifi(ssid, passphrase, "hottub-capture");  // separate hostname so it won't clash with the live device
+#else
     init_wifi(ssid, passphrase, "hottub-sensor");
+#endif
     webota.init(8080, "/update");
 
     // start telnet server
@@ -506,10 +533,6 @@ void setup() {
 
     haTime.setName("Time");
 
-    rawData.setName("Raw data");
-    rawData2.setName("Non-Temp");
-    rawData3.setName("CMD");
-    fbData.setName("FB");
     commandQueueSize.setName("Command Queue");
     timeSinceMsgStartSensor.setName("Command Time");
 
@@ -543,12 +566,14 @@ void setup() {
     hvac.setMaxTemp(40);
     hvac.setTempStep(0.5);
 
+#ifndef CAPTURE_MODE  // MQTT not needed while reverse-engineering - capture goes over telnet
 #ifdef BROKER_USERNAME
     mqtt.begin(BROKER_ADDR, BROKER_USERNAME, BROKER_PASSWORD);
 #else
     mqtt.begin(BROKER_ADDR);
 #endif
   xTaskCreatePinnedToCore(MQTTUpdate, "MQTTUpdate", 10000, NULL, 1, &MQTTUpdateTask, 1);
+#endif
 
 #ifdef ESP32
     Serial.println("Configuring WDT...");
@@ -598,6 +623,37 @@ int waitforGLBytes() {
     }
     return msgLength;
 }
+#ifdef CAPTURE_MODE
+// Passive bus sniffer for checksum reverse-engineering.
+// Listens to ALL traffic on the RS485 bus (no panel-select needed) and splits it into
+// bursts on bus-idle gaps. Each burst - which captures the REAL message length including
+// the trailing checksum byte the normal parser drops - is dumped as one "CAP:<hex>" line
+// over Serial + telnet. Works on any board wired only to RS485 A/B + GND.
+void captureRaw() {
+    static uint8_t buf[256];
+    static int n = 0;
+    static unsigned long lastByte = 0;
+
+    while (tub.available() > 0) {
+        uint8_t b = (uint8_t)tub.read();
+        if (n < (int)sizeof(buf)) buf[n++] = b;
+        lastByte = micros();
+    }
+
+    // Emit once the bus has been idle for >3ms (a real inter-burst gap at 115200 baud)
+    if (n > 0 && (micros() - lastByte) > 3000) {
+        String line = "CAP:";
+        for (int i = 0; i < n; i++) {
+            if (buf[i] < 0x10) line += '0';
+            line += String(buf[i], HEX);
+        }
+        Serial.println(line);
+        telnetSend(line);
+        n = 0;
+    }
+}
+#endif
+
 void readSerial(bool panelSelect) {
     // is data available and we are selected
     if ((panelSelect == LOW) && (tub.available() > 0)) {
@@ -619,6 +675,15 @@ void readSerial(bool panelSelect) {
     }
 }
 void loop() {
+#ifdef CAPTURE_MODE
+    captureRaw();          // passive bus sniffer - non-blocking, no panel-select needed
+    telnetLoop();
+    webota.handle();
+#ifdef ESP32
+    esp_task_wdt_reset();
+#endif
+    return;  // capture only - skip normal processing
+#endif
     bool panelSelect = (GPIO.in >> PIN_5_PIN_DEF) & 0x1;  // LOW when we are meant to read data
     readSerial(panelSelect);
     commandQueueSize.setValue((u_int8_t) sendBuffer.itemCount());
@@ -670,6 +735,7 @@ void handleMessage(size_t len, uint8_t buf[]) {
     if (buf[0] == 0xFA) {
         sendCommand();
     }
+    // Build a hex string of the message - kept for telnet debug and change detection only
     result = "";
     for (int i = 0; i < len; i++) {
         if (buf[i] < 0x10) {
@@ -677,168 +743,108 @@ void handleMessage(size_t len, uint8_t buf[]) {
         }
         result += String(buf[i], HEX);
     }
-    if (result.substring(0, 4) == "fa14") {
-        // Serial.println("FA 14");
-        // telnetSend(result);
 
-        // fa1433343043 = header + 340C = 34.0C
+    // FA14 = status / control message from the controller to our panel
+    // fa1433343043 = header + "340" + 'C' = 34.0C
+    if (buf[0] == 0xFA && buf[1] == 0x14) {
 
-        // If messages is temp or ---- for temp, it is status message
-        if (result.substring(10, 12) == "43" || result.substring(10, 12) == "46" || result.substring(10, 12) == "2d") {
+        // Byte 5: temperature unit ('C'=0x43, 'F'=0x46, '-'=0x2D when temp unknown)
+        uint8_t unit = buf[5];
+
+        // Only the C/F/- variants are status messages we can decode
+        if (unit == 0x43 || unit == 0x46 || unit == 0x2D) {
             tubpowerCalc = 0;
-            String pump = result.substring(13, 14);
 
-            if (pump == "0") {  // Pump 1 Off - Pump 2 Off - 0b0000
-                pump1State = 0;
-                pump2State = 0;
-            } else if (pump == "1") {  // Pump 1 Low - Pump 2 Off - 0b0001
-                pump1State = 1;
-                pump2State = 0;
-                tubpowerCalc += POWER_PUMP1_LOW;
-            } else if (pump == "2") {  // Pump 1 High - Pump 2 Off - 0b0010
-                pump1State = PUMP1_STATE_HIGH;
-                pump2State = 0;
-                tubpowerCalc += POWER_PUMP1_HIGH;
-            } else if (pump == "4") {  // Pump 1 Off - Pump 2 Low - 0b0100
-                pump1State = 0;
-                pump2State = 1;
-                tubpowerCalc += POWER_PUMP2_LOW;
-            } else if (pump == "5") {  // Pump 1 Low - Pump 2 Low - 0b0101
-                pump1State = 1;
-                pump2State = 1;
-                tubpowerCalc += POWER_PUMP1_LOW;
-                tubpowerCalc += POWER_PUMP2_LOW;
-            } else if (pump == "6") {  // Pump 1 High - Pump 2 Low - 0b0110
-                pump1State = PUMP1_STATE_HIGH;
-                pump2State = 1;
-                tubpowerCalc += POWER_PUMP1_HIGH;
-                tubpowerCalc += POWER_PUMP2_LOW;
-            } else if (pump == "8") {  // Pump 1 Off - Pump 2 High - 0b1000
-                pump1State = 0;
-                pump2State = PUMP2_STATE_HIGH;
-                tubpowerCalc += POWER_PUMP2_HIGH;
-            } else if (pump == "9") {  // Pump 1 Low - Pump 2 High - 0b1001
-                pump1State = 1;
-                pump2State = PUMP2_STATE_HIGH;
-                tubpowerCalc += POWER_PUMP1_LOW;
-                tubpowerCalc += POWER_PUMP2_HIGH;
-            } else if (pump == "a") {  // Pump 1 High - Pump 2 HIGH = 0b1010
-                pump1State = PUMP1_STATE_HIGH;
-                pump2State = PUMP2_STATE_HIGH;
-                tubpowerCalc += POWER_PUMP1_HIGH;
-                tubpowerCalc += POWER_PUMP2_HIGH;
-            }
+            // Byte 6: pump bitfield
+            //   bits 0-1 = pump1 (0=off, 1=low, 2=high)
+            //   bits 2-3 = pump2 (0=off, 1=low, 2=high)
+            uint8_t p1 = buf[6] & 0x03;
+            uint8_t p2 = (buf[6] >> 2) & 0x03;
 
-            String heater = result.substring(14, 15);
-            if (heater == "0") {
-                heaterState = false;
-            } else if (heater == "1") {
-                heaterState = true;
-                tubpowerCalc += POWER_HEATER;
-            } else if (heater == "2") {
-                heaterState = true;  // heater off, verifying temp change, but creates noisy state if we return false
+            // Map "high" to the configured high index so single-speed selects stay in range
+            pump1State = (p1 == 2) ? PUMP1_STATE_HIGH : p1;
+            pump2State = (p2 == 2) ? PUMP2_STATE_HIGH : p2;
+
+            if (p1 == 1) tubpowerCalc += POWER_PUMP1_LOW;
+            if (p1 == 2) tubpowerCalc += POWER_PUMP1_HIGH;
+            if (p2 == 1) tubpowerCalc += POWER_PUMP2_LOW;
+            if (p2 == 2) tubpowerCalc += POWER_PUMP2_HIGH;
+
+            // Byte 7: heater (high nibble, 0=off/1=on/2=verifying) and light (low nibble, 3=on)
+            heaterState = (buf[7] >> 4) & 0x03;
+            if (heaterState) {  // verifying (2) still draws power, so treat as on
                 tubpowerCalc += POWER_HEATER;
             }
-
             tubpower.setValue(tubpowerCalc);
 
-            String light = result.substring(15, 16);
-            if (light == "0") {
-                lightState = false;
-            } else if (light == "3") {
-                lightState = true;
-            }
+            lightState = (buf[7] & 0x03) != 0;
 
-            // Ignore last 2 bytes as possibly checksum, given we have temp earlier making look more complex than
-            // perhaps it is
+            // Bytes 8-21 form the status tail - only do the rest of the work when it changes.
+            // The trailing checksum byte means a temperature change also changes this range.
             String newRaw = result.substring(17, 44);
             if (lastRaw != newRaw) {
                 lastRaw = newRaw;
-                rawData.setValue(lastRaw.c_str());
 
-                String s = result.substring(17, 18);
-                if (s == "4") {
-                    state = "Sleep";
-                    tubMode.setState(MODE_IDX_SLP);
-                } else if (s == "9") {
-                    state = "Circulation";
-                    tubMode.setState(MODE_IDX_STD);  // TODO: confirm
-                } else if (s == "1") {
-                    state = "Standard";
-                    tubMode.setState(MODE_IDX_STD);
-                } else if (s == "2") {
-                    state = "Economy";
-                    tubMode.setState(MODE_IDX_ECO);
-                } else if (s == "a") {
-                    state = "Cleaning";  // TODO: can't tell our actual mode here - could be any of the 3 I think
-                } else if (s == "c") {
-                    state = "Circulation in sleep";
-                    tubMode.setState(MODE_IDX_SLP);
-                } else if (s == "b" || s == "3") {
-                    state = "Std in Eco";  // Was in eco, Swap to STD for 1 hour only
-                    tubMode.setState(MODE_IDX_STD);
-                } else {
-                    state = "Unknown " + s;
+                // Byte 8 (low nibble): operating mode
+                uint8_t mode = buf[8] & 0x0F;
+                switch (mode) {
+                    case 0x1: state = "Standard";             tubMode.setState(MODE_IDX_STD); break;
+                    case 0x2: state = "Economy";              tubMode.setState(MODE_IDX_ECO); break;
+                    case 0x4: state = "Sleep";                tubMode.setState(MODE_IDX_SLP); break;
+                    case 0x9: state = "Circulation";          tubMode.setState(MODE_IDX_STD); break;  // TODO: confirm index
+                    case 0xA: state = "Cleaning";             break;  // mode unknown during cleaning
+                    case 0xB:
+                    case 0x3: state = "Std in Eco";           tubMode.setState(MODE_IDX_STD); break;  // STD for 1 hour only
+                    case 0xC: state = "Circulation in sleep"; tubMode.setState(MODE_IDX_SLP); break;
+                    default:  state = "Unknown mode " + String(mode, HEX); break;
                 }
 
-                String menu = result.substring(18, 20);
-                if (menu == "00") {
-                    // idle
-                } else if (menu == "4c") {
-                    state = "Set Mode";
-                } else if (menu == "46") {
-                    state = "Set Temperature";
-                } else if (menu == "5a") {
-                    state = "Standby?";  // WT: not tested to confirm if this is the act of setting Standby or just seen
-                                         // when in standby
-                } else {                 // 46 for set temp, but also other things like filter time
-                    state = "menu " + menu;
+                // Byte 9: menu mode (overrides the state text above when in a menu)
+                uint8_t menu = buf[9];
+                switch (menu) {
+                    case 0x00:                            break;  // idle - keep mode state set above
+                    case 0x46: state = "Set Temperature"; break;
+                    case 0x4C: state = "Set Mode";        break;
+                    case 0x5A: state = "Standby";         break;  // WT: not confirmed if this is setting vs in standby
+                    default:   state = "Menu " + String(menu, HEX); break;
                 }
 
-                // 94600008002ffffff0200000000f5
-
-                if (result.substring(28, 32) != "ffff") {
+                // Bytes 14-15: time HH:MM (0xFF = unknown)
+                if (buf[14] != 0xFF && buf[15] != 0xFF) {
                     timeString = HexString2TimeString(result.substring(28, 32));
                 } else {
                     timeString = "--:--";
                 }
                 haTime.setValue(timeString.c_str());
 
-                // temp up - ff0100000000?? - end varies
-
-                // temp down - ff0200000000?? - end varies
-
-                String cmd = result.substring(34, 44);
-                if (cmd == "0000000000") {
-                    // none
-                } else if (cmd.substring(0, 4) == "01") {
+                // Byte 17: command echo (0x01 = temp up, 0x02 = temp down, 0x00 = idle)
+                uint8_t cmdEcho = buf[17];
+                if (cmdEcho == 0x01) {
                     state = "Temp Up";
-                } else if (cmd.substring(0, 4) == "02") {
+                } else if (cmdEcho == 0x02) {
                     state = "Temp Down";
-                } else {
-                    telnetSend("CMD: " + cmd);
                 }
+
+                // Detect when the controller has accepted our command (echo bytes changed)
+                String cmd = result.substring(34, 44);
                 if (!lastRaw3.equals(cmd)) {
-                    // Controller accepted command
-                    if(commandPending) {
+                    if (commandPending) {
                         commandPending = false;
                         sendBuffer.dequeue();
                         Serial.printf("YAY: command response : %u\n", timeSinceMsgStart);
                         timeSinceMsgStartSensor.setValue((int) timeSinceMsgStart);
                     }
                     lastRaw3 = cmd;
-                    if(cmd != "0000000000") {  // ignore idle command
-                        rawData3.setValue(lastRaw3.c_str());
-                    }
                 }
 
-
-                if (result.substring(10, 12) == "43" || result.substring(10, 12) == "46") {  // "C" or "F"
-                    double tmp = (HexString2ASCIIString(result.substring(4, 10)).toDouble() / 10);
-                    if (menu == "46") {
+                if (unit == 0x43 || unit == 0x46) {  // 'C' or 'F' - actual temperature present
+                    // Bytes 2-4 are ASCII digits, value is tenths of a degree
+                    char digits[4] = {(char)buf[2], (char)buf[3], (char)buf[4], '\0'};
+                    double tmp = atoi(digits) / 10.0;
+                    if (menu == 0x46) {
                         tubTargetTemp = tmp;
                         targetTemp.setValue((float)tubTargetTemp);
-                        if (sendBuffer.isEmpty()) {  // supress setting the target while we are changing the target
+                        if (sendBuffer.isEmpty()) {  // suppress setting the target while we are changing it
                             hvac.setTargetTemperature((float)tubTargetTemp);
                         }
                         Serial.printf("Sent target temp data %f\n", tubTargetTemp);
@@ -857,75 +863,31 @@ void handleMessage(size_t len, uint8_t buf[]) {
                             timeToTemp.setValue((float) 0);
                         }
                     }
-                } else if (result.substring(10, 12) == "2d") {  // "-"
-                                                                //          Serial.println("temp = unknown");
-                                                                //          telnetSend("temp = unknown");
-                } else {
-                    Serial.println("non-temp " + result);
-                    telnetSend("non-temp " + result);
                 }
+                // unit == 0x2D : temperature currently unknown, nothing to publish
 
-                if(heaterState) {
+                if (heaterState) {
                     hvac.setMode(HAHVAC::HeatMode);
-                }
-                else if(tubMode.getCurrentState() == MODE_IDX_STD) {
-                    hvac.setMode(HAHVAC::AutoMode);                    
-                }
-                else  {
+                } else if (tubMode.getCurrentState() == MODE_IDX_STD) {
+                    hvac.setMode(HAHVAC::AutoMode);
+                } else {
                     hvac.setMode(HAHVAC::OffMode);
                 }
 
                 currentState.setValue(state.c_str());
             }
-        } else {
-            // FA but not temp data
-            lastRaw2 = result.substring(4, 28);
-            rawData2.setValue(lastRaw2.c_str());
+
+            pump1.setState(pump1State);
+            pump2.setState(pump2State);
+            heater.setState(heaterState);
+            light.setState(lightState);
         }
+        // FA14 but not a C/F/- status message - nothing to publish
 
-        if (result.length() >= 64) {  // "Long" messages only
-            String tail = result.substring(46, 64);
-            if (tail != lastFB) {
-                lastFB = tail;
-                fbData.setValue(lastFB.c_str());
-            }
-        }
+    } else if (buf[0] == 0xAE && buf[1] == 0x0D) {
+        // AE0D message - structure not yet decoded, nothing to publish
 
-        pump1.setState(pump1State);
-        pump2.setState(pump2State);
-        heater.setState(heaterState);
-        light.setState(lightState);
-
-        // end of FA14
-    } else if (result.substring(0, 2) == "fb") {
-        if (result != lastFB) {
-            lastFB = result;
-            fbData.setValue(lastFB.c_str());
-        }
-    } else if (result.substring(0, 4) == "ae0d") {
-        // Serial.println("AE 0D");
-        // telnetSend(result);
-
-        String message = result.substring(0, 32);  // ignore any FB ending
-
-        if (result.substring(0, 6) == "ae0d01" && message != "ae0d010000000000000000000000005a") {
-            if (!lastRaw4.equals(message)) {
-                lastRaw4 = message;
-                // rawData4.setValue(lastRaw4.c_str());
-            }
-        } else if (result.substring(0, 6) == "ae0d02" && message != "ae0d02000000000000000000000000c3") {
-            if (!lastRaw5.equals(message)) {
-                lastRaw5 = message;
-                // rawData5.setValue(lastRaw5.c_str());
-            }
-        } else if (result.substring(0, 6) == "ae0d03" && message != "ae0d03000000000000000000000000b4") {
-            if (!lastRaw6.equals(message)) {
-                lastRaw6 = message;
-                // rawData6.setValue(lastRaw6.c_str());
-            }
-        }
-        // end of AE 0D
-    } else {
+    } else if (buf[0] != 0xFB) {  // FB messages are known but carry nothing we publish
         Serial.printf("Unknown message (%u): ", result.length());
         Serial.println(result);
         telnetSend("U: " + result);

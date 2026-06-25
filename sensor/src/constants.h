@@ -1,3 +1,13 @@
+// FB06 command frame (9 bytes):
+//   [0]    0xFB          start byte
+//   [1]    0x06          length
+//   [2]    0x03 or 0x43  destination / device class
+//   [3]    0x45 or 0x43  device type (0x45=panel, 0x43=jets)
+//   [4]    0x0E or 0x06  command category
+//   [5]    0x00          always zero
+//   [6]    cmd           command code (bit per button)
+//   [7]    0xFF ^ cmd    one's complement of cmd
+//   [8]    checksum      (algorithm not yet confirmed)
 #define COMMAND_UP          "fb0603450e0001fe66"
 #define COMMAND_DOWN        "fb0603450e0002fd50"
 //#define COMMAND_TOGGLE      "fb066666666609f6c2"
