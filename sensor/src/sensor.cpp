@@ -66,11 +66,15 @@ int delayTime = DELAY_TIME_DEFAULT;
 #define tubUART UART_NUM_2
 #define RX_PIN 21
 #define TX_PIN 22
-#define RTS_PIN_DEF 25     // unused in passive capture (transceiver is auto-direction); harmless GPIO
-#define PIN_5_PIN_DEF 25   // unused: passive sniffer does not use panel-select
+#define RTS_PIN_DEF 33     // dummy RS485-direction pin: transceiver is auto-direction, so nothing is wired here
+#define PIN_5_PIN_DEF 25   // panel-select (pin5) input - REQUIRED in live/control mode (unused only in CAPTURE_MODE)
 #define T_CAN485_5V_EN 16  // enable on-board 5V boost (powers the RS485 chip)
 #define T_CAN485_EN    17  // RS485 chip enable (RE)
 #define T_CAN485_SE    19  // RS485 auto-direction enable (SHDN)
+// The T-CAN485 transceiver may idle inverted vs a MAX485, which decodes the bus as
+// garbage (no FA/AE/FB). Set true to invert RX. Flip this if capture shows no FA messages.
+// false = correct A/B wiring (pin 1->A, pin 3->B); true compensates for swapped A/B.
+#define T_CAN485_INVERT_RX false
 
 #elif RSC3
 #define tub Serial1
@@ -111,8 +115,9 @@ SoftwareSerial tub;
 
 // Capture mode: dump every raw bus message (full real length, incl. the trailing
 // checksum byte the normal parser drops) over Serial + telnet as "CAP:<hex>".
-// Used to reverse-engineer the message checksum. Normal MQTT/HA processing is paused.
-// Enabled automatically by the [env:t-can485] build flag - leave commented here.
+// Used to reverse-engineer the message checksum. Normal MQTT/HA/web processing is paused.
+// Uncomment the line below to enable capture mode (any build); comment it out again for
+// normal live/web/control mode. (Alternatively add -D CAPTURE_MODE to a build's flags.)
 // #define CAPTURE_MODE
 
 // ************************************************************************************************
@@ -418,7 +423,12 @@ void setup() {
     pinMode(T_CAN485_EN, OUTPUT);    digitalWrite(T_CAN485_EN, HIGH);
     pinMode(T_CAN485_SE, OUTPUT);    digitalWrite(T_CAN485_SE, HIGH);
 #endif
-#ifdef ESP32
+#ifdef T_CAN485
+    // Direct 115200 begin with optional RX inversion (the 9600->115200 dance is a
+    // workaround for a different board's begin() hang and isn't needed here).
+    Serial.printf("T-CAN485 serial pins %u,%u invertRX=%d\n", RX_PIN, TX_PIN, T_CAN485_INVERT_RX);
+    tub.begin(115200, SERIAL_8N1, RX_PIN, TX_PIN, T_CAN485_INVERT_RX);
+#elif defined(ESP32)
     Serial.printf("Setting serial port as pins %u, %u\n", RX_PIN, TX_PIN);
     tub.begin(9600, SERIAL_8N1, RX_PIN, TX_PIN);
     while (tub.available() > 0) {  // workarond for bug with hanging during Serial2.begin -
@@ -467,6 +477,8 @@ void setup() {
     // start web
     webserver.on("/", handleRoot);
     webserver.on("/send", handleSend);
+    webserver.on("/manifest.json", handleManifest);
+    webserver.on("/icon.svg", handleIcon);
     webserver.begin();
     webSocket.begin();
     webSocket.onEvent(webSocketEvent);
