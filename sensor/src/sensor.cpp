@@ -464,6 +464,8 @@ void setup() {
     // start web
     webserver.on("/", handleRoot);
     webserver.on("/send", handleSend);
+    webserver.on("/manifest.json", handleManifest);
+    webserver.on("/icon.svg", handleIcon);
     webserver.begin();
     webSocket.begin();
     webSocket.onEvent(webSocketEvent);
